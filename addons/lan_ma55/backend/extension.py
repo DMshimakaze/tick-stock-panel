@@ -1,18 +1,21 @@
-"""Official lan.ma55 package: startup owns the shared-data consumer."""
+"""MA55 routes and startup for the single workbench owner."""
 
 import json
 import os
-from pathlib import Path
-
-from fastapi import APIRouter, HTTPException, Query
-from contextlib import contextmanager
 import re
 import sqlite3
-from .market_grid import CAPACITY, latest_point, now_cn, wall
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Literal
 
+from fastapi import APIRouter, HTTPException, Path as PathParam, Query, Response
+from pydantic import BaseModel, ConfigDict, Field
+
+from .market_grid import CAPACITY, latest_point, now_cn, wall
+from .native15_owner import candidates_page
 from .runtime import Worker
 from .store import read_page
-from .native15_owner import candidates_page
+from .workbench_bridge import ID_PATTERN, SLOT_PATTERN
 
 EXTENSION_ID = "lan.ma55"
 EXTENSION_API_VERSION = 1
@@ -20,8 +23,20 @@ worker = None
 data_path = None
 
 
+class WorkbenchCommand(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["edit", "chart", "history", "members"]
+    client_id: str = Field(pattern=ID_PATTERN)
+    request_id: str = Field(pattern=ID_PATTERN)
+    request_ms: int = Field(strict=True, gt=0)
+    payload_json: str = Field(min_length=2, max_length=65_536)
+
+
 def startup(context):
     global worker, data_path
+    if worker is not None and worker.thread.is_alive():
+        return
     folder = Path(context.data_dir) / "user_data" / "lan_ma55"
     config_file = folder / "settings.json"
     config = (
@@ -41,7 +56,6 @@ def startup(context):
         api_base=config.get(
             "api_base", f"http://{host}:{os.environ.get('BACKEND_PORT', '3018')}"
         ),
-        api_token=config.get("api_token") or os.environ.get("MA55_TSP_EXT_TOKEN"),
     )
     data_path = folder / "state.sqlite3"
     worker = Worker(context, settings)
@@ -60,6 +74,43 @@ def setup(registrar):
             if worker
             else dict(phase="NOT_STARTED", backend_scanning=False)
         )
+
+    @public.get("/workbench")
+    def workbench():
+        payload = None
+        if worker:
+            with worker.lock:
+                payload = worker.view_json
+        return Response(payload or "null", media_type="application/json")
+
+    @public.get("/runtime")
+    def workbench_runtime():
+        if worker:
+            with worker.lock:
+                return worker.runtime_view
+
+    def workbench_bridge():
+        if worker is None or worker.bridge is None or not worker.thread.is_alive():
+            raise HTTPException(503, "工作台后台尚未就绪")
+        return worker.bridge
+
+    @public.post("/commands", status_code=202)
+    def command(body: WorkbenchCommand):
+        bridge = workbench_bridge()
+        try:
+            scope = bridge.submit(body.kind, body.model_dump(exclude={"kind"}))
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from None
+        return {"scope": scope}
+
+    @public.get("/receipts/{scope}")
+    def receipt(
+        scope: str = PathParam(pattern=SLOT_PATTERN),
+        client_id: str = Query(pattern=ID_PATTERN),
+        request_id: str = Query(pattern=ID_PATTERN),
+        request_ms: int = Query(gt=0),
+    ):
+        return workbench_bridge().receipt(scope, client_id, request_id, request_ms)
 
     @public.get("/events")
     @router.get("/events")

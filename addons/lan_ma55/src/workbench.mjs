@@ -18,7 +18,7 @@ export function mountWorkbench(el, ctx, { makeChart = createWorkbenchChart, inte
   const $ = role => node.querySelector(`[data-role="${role}"]`);
   const action = name => node.querySelector(`[data-act="${name}"]`);
   const io = createWorkbenchIO(ctx.api, ioOptions);
-  let view = null, lastRaw = null, lastFocus = null, board = '';
+  let view = null, lastFocus = null, board = '';
   let runtime = null, statusError = '', viewError = '', reason = '';
   let access = activationAccess(null, null), resultPeriod = '15m', resultToday = false, expanded = false, results = [];
   const parts = new Map(), hiddenAverages = new Set(), collapsedMatrix = new Set();
@@ -294,16 +294,14 @@ export function mountWorkbench(el, ctx, { makeChart = createWorkbenchChart, inte
       if (stopped) return;
       if (!view || force || viewError || (runtime?.result_id && runtime.result_id !== view.result_id)) {
         try {
-          const raw = await io.view();
+          const incoming = await io.view();
           if (stopped) return;
-          if (!raw && view) throw Error('观察结果暂不可读');
-          if (raw && raw !== lastRaw) {
-            const incoming = JSON.parse(raw);
-            if ((!runtime?.result_id || incoming.result_id === runtime.result_id)
-                && (!lastFocus || incoming.focus.revision >= lastFocus.revision)) {
-              updateFocus(incoming.focus);
-              lastRaw = raw; view = { ...incoming, focus: lastFocus };
-            }
+          if (!incoming && view) throw Error('观察结果暂不可读');
+          if (incoming && incoming.result_id !== view?.result_id
+              && (!runtime?.result_id || incoming.result_id === runtime.result_id)
+              && (!lastFocus || incoming.focus.revision >= lastFocus.revision)) {
+            updateFocus(incoming.focus);
+            view = { ...incoming, focus: lastFocus };
           }
           viewError = '';
         } catch (error) { viewError = statusText(error.message); }

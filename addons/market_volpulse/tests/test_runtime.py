@@ -4,7 +4,7 @@ import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import AsyncMock
+from unittest.mock import patch
 
 import httpx
 
@@ -139,8 +139,6 @@ class Runtime(unittest.IsolatedAsyncioTestCase):
         self.now = at('13:00:07')
         self.worker = Worker(self.folder, clock=lambda: self.now)
         self.worker.store = Store(self.folder / 'state.sqlite3')
-        self.worker.publisher = AsyncMock()
-        self.worker.publisher.command.return_value = None
         self.worker.sessions = DAYS
         self.worker.day, self.worker.prior = DAY, (PREV, DAYS[0])
         self.worker.phase = 'LIVE'
@@ -154,7 +152,12 @@ class Runtime(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(receipt['revision'], 1)
         self.assertEqual(self.worker.next_quote, self.now)
         self.assertEqual(Store(self.folder / 'state.sqlite3').load_settings(), (settings, 1, '2' * 32))
-        self.assertIsNone(await self.worker._apply_command(command, self.now))
+        restarted = Worker(self.folder, clock=lambda: self.now)
+        restarted.store = Store(self.folder / 'state.sqlite3')
+        restarted.settings, restarted.revision, restarted.last_request = restarted.store.load_settings()
+        replay = await restarted._apply_command(command, self.now)
+        self.assertTrue(replay['ok'])
+        self.assertEqual(replay['revision'], 1)
         conflict = await self.worker._apply_command(command | {'request_id': '3' * 32}, self.now)
         self.assertFalse(conflict['ok'])
         self.assertEqual(self.worker.settings, settings)
@@ -162,34 +165,32 @@ class Runtime(unittest.IsolatedAsyncioTestCase):
     async def test_publish_failure_retries_and_tracks_previous_success(self):
         self.worker.dirty = True
         self.worker._status(publish_ok_at=at('12:55').isoformat())
-        self.worker.publisher.side_effect = httpx.ConnectError('unavailable')
-        await self.worker._publish(self.now)
+        self.worker.view_json = b'{"schema_version":1}'
+        with patch('backend.worker.json.dumps', side_effect=ValueError('projection is invalid')):
+            await self.worker._publish(self.now)
         self.assertTrue(self.worker.dirty)
-        self.assertEqual(self.worker.status['publish_error'], '连接失败')
+        self.assertEqual(self.worker.status['publish_error'], '响应为空或数据校验失败')
         self.assertEqual(self.worker.status['publish_ok_at'], at('12:55').isoformat())
-        self.worker.publisher.side_effect = None
-        self.worker.publisher.last_bytes = 123
+        self.assertEqual(self.worker.view_json, b'{"schema_version":1}')
         await self.worker._publish(self.now + timedelta(seconds=20))
         self.assertFalse(self.worker.dirty)
         self.assertIsNone(self.worker.status['publish_error'])
 
     async def test_settings_receipt_waits_for_the_matching_view(self):
         self.worker.next_command = self.now
-        self.worker.publisher.command.return_value = dict(
+        command = dict(
             kind='settings', request_id='4' * 32, sent_at=int(self.now.timestamp() * 1000),
             revision=0, values=Settings(window=10).public(),
         )
+        self.worker.exchange.submit(command, self.now)
         await self.worker._commands(self.now)
-        self.worker.publisher.put.assert_not_awaited()
+        self.assertIsNone(self.worker.exchange.receipt(command['request_id'], self.now))
         await self.worker._publish(self.now)
         await self.worker._commands(self.now + timedelta(seconds=4))
-        self.worker.publisher.put.assert_awaited_once()
-        self.assertEqual(self.worker.publisher.call_args.args[0]['window'], 10)
-        self.assertEqual(self.worker.publisher.put.call_args.args[1]['revision'], 1)
+        self.assertEqual(json.loads(self.worker.view_json)['window'], 10)
+        self.assertEqual(self.worker.exchange.receipt(command['request_id'], self.now)['revision'], 1)
 
     async def test_duplicate_owner_releases_lease_on_stop(self):
-        path = self.folder / 'bridge.json'
-        path.write_text(json.dumps({'api_base': 'http://127.0.0.1:3018', 'api_token': 'test'}))
         entered = asyncio.Event()
 
         async def hold():

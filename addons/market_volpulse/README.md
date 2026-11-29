@@ -1,6 +1,6 @@
 # 大盘量能 · Market VolPulse
 
-TSP v0.4.1 的独立 `market.volpulse` 0.1.0 扩展。左侧导航打开「大盘量能」，可查看沪深两市和四个指数的累计成交额、上一交易日同期、全天预测、边际量比和异动。数据单位为人民币元，页面以亿元显示。
+TSP v0.4.3 的独立 `market.volpulse` 0.1.1 扩展。左侧导航打开「大盘量能」，可查看沪深两市和四个指数的累计成交额、上一交易日同期、全天预测、边际量比和异动。数据单位为人民币元，页面以亿元显示。
 
 ## 行情与算法
 
@@ -21,23 +21,17 @@ python -B -m unittest discover -s tests -v
 node --test tests/*.test.mjs
 pnpm install --frozen-lockfile
 pnpm build
-python -B build_backend.py --destination <交付路径>/market-volpulse-0.1.0.zip
+python -B build_backend.py --destination <交付路径>/market-volpulse-0.1.1.zip
 ```
 
 构建输出 ES 模块以及独立安装 ZIP。`preview/` 是源码布局演示，实际安装包只收录清单、后台、前端模块和许可证。
 
 ## 隔离安装
 
-在隔离 TSP 的「设置 → 导入与备份」选择 ZIP，预检、确认信任并保存。通过该实例的管理会话准备三个固定 Ext Data 表和专用 Token，然后重启单 worker 宿主。
-
-```powershell
-python -B -m backend.bridge --data-dir <隔离数据目录> --url http://127.0.0.1:<后端端口>
-```
-
-已设置面板密码的实例追加 `--session`，在交互提示中输入已授权的管理会话凭据。后台通过 `read:ext`、`write:ext` 调用 Ext Data HTTP，凭据保存在插件独立运行目录。管理会话可访问 `/api/extensions/market.volpulse/v1/status` 查看最近成功、请求计数、覆盖和下一次计划。停用通过「已安装扩展」操作，重启生效，SQLite 继续保留。
+在 TSP 的「设置 → 导入与备份」选择 ZIP，预检、确认信任并保存，然后重启单 worker 宿主。页面通过 Page Pack 的 `extensionRequest` 读取投影并向单一 worker 提交设置与历史请求，沿用宿主登录态。管理会话可访问 `/api/extensions/market.volpulse/v1/status` 查看请求计数、覆盖和下次计划。启停通过「已安装扩展」操作，重启生效，设置与历史继续保存在原 SQLite 中。
 
 ### 正式实例
 
-0.1.0 已在本机正式 TSP v0.4.1 启用，菜单为「大盘量能」。TSP v0.4.1 的 Ext Data 写入会删除宿主共享策略结果缓存并清理内存行情视图。正式安装在收盘后完成，持续盘中发布的宿主负载待观察。
+0.1.1 已在正式 TSP v0.4.3 启用。升级、看板对照和数据保全见 [v0.4.3 验收记录](../lan_ma55/V043_PLUGIN_ISOLATION_20261129.md)。
 
 本机有界验证使用三个公开端点。生产使用与行情再分发应分别核对数据方的适用条款和授权，尤其是东财对行情再传播的限制。[东方财富法律声明](https://about.eastmoney.com/home/legal) · [新浪财经用户协议](https://finance.sina.com.cn/roll/2021-05-12/doc-ikmxzfmm2033220.shtml)

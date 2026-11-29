@@ -1,8 +1,4 @@
-export const WORKBENCH = 'lan_ma55_sector_workbench_v1';
-export const RUNTIME = 'lan_ma55_sector_runtime_v1';
-export const COMMAND = 'lan_ma55_sector_command_v1';
-export const RECEIPT = 'lan_ma55_sector_receipt_v1';
-const SLOTS = 16, COMMAND_ROWS = 4 * SLOTS, LEASE_MS = 90000;
+const LEASE_MS = 90000;
 
 export const TIMEFRAMES = ['15m', '30m', '60m', '120m', 'daily', 'weekly'];
 export const PERIOD_LABEL = { '15m': '15m', '30m': '30m', '60m': '60m', '120m': '120m', daily: '日K', weekly: '周K' };
@@ -88,58 +84,35 @@ export function deepLink(search) {
 export function createWorkbenchIO(api, {
   uuid = () => globalThis.crypto.randomUUID(), clock = Date.now,
   wait = ms => new Promise(resolve => setTimeout(resolve, ms)),
-  locks = globalThis.navigator?.locks,
 } = {}) {
   const client_id = uuid(), generations = new Map();
   let pendingWrite = Promise.resolve();
   let disposed = false;
-  async function readRows(table, limit) {
-    // Ext Data readers can briefly see a Parquet footer during an official ingest.
-    for (const delay of [80, 200, 0]) {
-      try {
-        return await api.extDataRows(table, { limit });
-      } catch (error) {
-        if (disposed || error.status !== 500 || !delay) throw error;
-        await wait(delay);
-      }
-    }
-  }
+  const request = (path, options) =>
+    api.extensionRequest('lan.ma55', path, { quiet: true, cache: 'no-store', ...options });
   async function submit(kind, args) {
     const generation = (generations.get(kind) || 0) + 1;
     generations.set(kind, generation);
     const current = () => !disposed && generations.get(kind) === generation;
     const request_id = uuid();
-    async function write() {
-      for (let attempt = 0; attempt < 3 && current(); attempt++) {
-        const { rows } = await readRows(COMMAND, COMMAND_ROWS);
-        if (!current()) return null;
-        const active = rows.filter(row => row.scope.startsWith(kind + '-') && clock() - row.request_ms < LEASE_MS);
-        const taken = new Set(active.map(row => row.scope));
-        const scope = active.find(row => row.client_id === client_id)?.scope
-          || Array.from({ length: SLOTS }, (_, i) => kind + '-' + i).find(slot => !taken.has(slot));
-        if (!scope) throw Error('工作台会话已满，请稍后重试');
-        const request = { scope, client_id, request_id, request_ms: clock(), payload_json: JSON.stringify(args) };
-        await api.extDataIngest(COMMAND, { rows: [request] });
-        if (!current()) return null;
-        const echo = (await readRows(COMMAND, COMMAND_ROWS)).rows.find(row => row.scope === scope);
-        if (echo?.client_id === client_id && echo.request_id === request_id) return request;
-      }
-      if (current()) throw Error('工作台会话发生竞争，请重试');
-      return null;
-    }
-    // TSP snapshot ingests share one temporary path per table. Serialize the
-    // read/merge/echo across this origin's tabs, then release it before polling.
-    const sending = pendingWrite.catch(() => {}).then(() =>
-      locks ? locks.request(COMMAND, write) : write());
+    const sending = pendingWrite.catch(() => {}).then(async () => {
+      if (!current()) return null;
+      const identity = { client_id, request_id, request_ms: clock() };
+      const { scope } = await request('v1/commands', {
+        method: 'POST', body: JSON.stringify({ kind, ...identity, payload_json: JSON.stringify(args) }),
+      });
+      return { scope, ...identity };
+    });
     pendingWrite = sending;
     const sent = await sending;
     if (!sent) return null;
+    const { scope, ...identity } = sent;
+    const receiptPath = `v1/receipts/${scope}?${new URLSearchParams(identity)}`;
     while (current() && clock() - sent.request_ms < LEASE_MS) {
-      const { rows } = await readRows(RECEIPT, COMMAND_ROWS);
+      const receipt = await request(receiptPath);
       if (!current()) return null;
-      const receipt = rows.find(row => row.scope === sent.scope && row.client_id === client_id
-        && row.request_id === request_id && row.request_ms === sent.request_ms);
-      if (receipt) {
+      if (receipt?.scope === scope && receipt.client_id === client_id
+          && receipt.request_id === request_id && receipt.request_ms === sent.request_ms) {
         const result = JSON.parse(receipt.payload_json);
         if (result.ok === false) {
           const error = Error(statusText(result.error));
@@ -157,14 +130,8 @@ export function createWorkbenchIO(api, {
     return null;
   }
   return {
-    async view() {
-      const { rows } = await readRows(WORKBENCH, 1);
-      return rows[0]?.payload_json || null;
-    },
-    async runtime() {
-      const { rows } = await readRows(RUNTIME, 1);
-      return rows[0]?.payload_json ? JSON.parse(rows[0].payload_json) : null;
-    },
+    view: () => request('v1/workbench'),
+    runtime: () => request('v1/runtime'),
     submit,
     dispose() { disposed = true; },
   };

@@ -9,7 +9,7 @@ def build(destination=None, page=None):
     page = Path(page) if page else root / 'dist/extension.js'
     if not page.is_file():
         raise FileNotFoundError('Run pnpm build first')
-    target = Path(destination) if destination else root / 'dist/market-volpulse-0.1.0.zip'
+    target = Path(destination) if destination else root / 'dist/market-volpulse-0.1.1.zip'
     target.parent.mkdir(parents=True, exist_ok=True)
     backend = sorted((root / 'backend').glob('*.py'))
     with ZipFile(target, 'w', ZIP_DEFLATED) as archive:

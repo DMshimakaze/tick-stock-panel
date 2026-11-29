@@ -1,4 +1,4 @@
-"""Single owner for the bounded quote, history and Ext Data exchanges."""
+"""Single owner for quotes, history and the VolPulse page."""
 import asyncio
 import json
 import logging
@@ -10,13 +10,12 @@ from datetime import datetime, timedelta
 
 import httpx
 
-from .bridge import BRIDGE_FILE, local_url
+from .bridge import COMMAND_LEASE_SECONDS, PageExchange
 from .calendar import confirmed_sessions
 from .clock import CN, position
 from .collector import record_alerts, save_closed
 from .projection import build_view, cutoff_for, prepare_view
 from .providers import SYMBOLS, Client
-from .publisher import RECEIPT_TABLE, Publisher
 from .schedule import CLOSE, next_open, request_failure, session_at
 from .settings import Settings
 from .store import Store
@@ -32,12 +31,14 @@ class Worker:
         self.clock = clock
         self.load_calendar = calendar
         self.task = None
-        self.status = dict(state='STARTING', worker_pid=os.getpid())
+        self.status = dict(state='STARTING', version='0.1.1', worker_pid=os.getpid())
         self.settings = Settings()
         self.revision = 0
         self.published_revision = -1
         self.last_request = None
         self.receipt = None
+        self.exchange = PageExchange()
+        self.view_json = None
         self.sessions = ()
         self.prior = ()
         self.verified_sina = set()
@@ -70,14 +71,9 @@ class Worker:
             await asyncio.gather(self.task, return_exceptions=True)
 
     async def run(self):
-        bridge = self.folder / BRIDGE_FILE
-        if not bridge.is_file():
-            self._status(state='WAITING_FOR_SETUP', reason='请通过 TSP 管理会话准备扩展表和发布凭据')
-            return
         lease = None
         try:
-            config = json.loads(bridge.read_text(encoding='utf-8'))
-            url = local_url(config['api_base'])
+            self.folder.mkdir(parents=True, exist_ok=True)
             lease = sqlite3.connect(self.folder / 'owner.sqlite3', timeout=0)
             try:
                 lease.execute('BEGIN IMMEDIATE')
@@ -90,10 +86,8 @@ class Worker:
             self.settings, self.revision, self.last_request = self.store.load_settings()
             now = self.clock()
             self.next_quote = self.next_history = self.next_command = self.next_publish = self.next_calendar = now
-            async with (httpx.AsyncClient(timeout=3, headers={'User-Agent': 'TSP Market VolPulse/0.1.0'}) as source_http,
-                        httpx.AsyncClient(base_url=url, timeout=5, trust_env=False,
-                                          headers={'Authorization': 'Bearer ' + config['api_token']}) as host_http):
-                self.source, self.publisher = Client(source_http), Publisher(host_http)
+            async with httpx.AsyncClient(timeout=3, headers={'User-Agent': 'TSP Market VolPulse/0.1.1'}) as source_http:
+                self.source = Client(source_http)
                 while True:
                     try:
                         delay = await self.tick()
@@ -104,12 +98,12 @@ class Worker:
                     await asyncio.sleep(delay)
         except (OSError, KeyError, TypeError, ValueError, sqlite3.Error) as exc:
             LOG.warning('VolPulse startup failed: %s', type(exc).__name__)
-            self._status(state='STARTUP_ERROR', reason='插件本地配置或数据库打不开')
+            self._status(state='STARTUP_ERROR', reason='插件本地数据库打不开')
         finally:
             if lease is not None:
                 lease.close()
-        if self.status['state'] == 'RUNNING':
-            self._status(state='STOPPED')
+            if self.status['state'] == 'RUNNING':
+                self._status(state='STOPPED')
 
     def _status(self, **values):
         self.status = {**self.status, **values}
@@ -333,12 +327,12 @@ class Worker:
         history = sorted((self.store.available_days() & set(self.sessions)) - {self.day}, reverse=True)[:30]
         view.update(runtime=self.status, settings=self.settings.public(), settings_revision=self.revision, dates=history)
         try:
-            await self.publisher(view)
-        except (httpx.HTTPError, ValueError) as exc:
+            self.view_json = json.dumps(view, ensure_ascii=False, allow_nan=False, separators=(',', ':')).encode()
+        except ValueError as exc:
             reason, self.next_publish = request_failure(exc, now, 15)
             self._status(publish_error=reason)
         else:
-            self._status(publish_ok_at=self.clock().isoformat(), publish_error=None, view_bytes=self.publisher.last_bytes)
+            self._status(publish_ok_at=self.clock().isoformat(), publish_error=None, view_bytes=len(self.view_json))
             self.published_revision = self.revision
             self.next_publish = now + timedelta(seconds=self.settings.refresh_seconds if self.phase == 'LIVE' else 1)
             self.dirty = False
@@ -349,15 +343,18 @@ class Worker:
         self.next_command = now + timedelta(seconds=COMMAND_INTERVAL)
         try:
             if self.receipt is None:
-                command = await self.publisher.command()
+                command = self.exchange.pending(now)
                 if command is not None:
-                    self.receipt = await self._apply_command(command, now)
+                    reply = await self._apply_command(command, now)
+                    if reply is not None:
+                        self.receipt = (command, reply)
             if self.receipt is not None:
-                if self.receipt.get('revision', -1) > self.published_revision:
+                command, reply = self.receipt
+                if reply.get('revision', -1) > self.published_revision:
                     return
-                await self.publisher.put(RECEIPT_TABLE, self.receipt)
+                self.exchange.finish(command, reply)
                 self.receipt = None
-        except (httpx.HTTPError, ValueError, KeyError) as exc:
+        except (sqlite3.Error, ValueError, KeyError) as exc:
             reason, self.next_command = request_failure(exc, now, 10)
             self._status(command_error=reason)
         else:
@@ -366,12 +363,9 @@ class Worker:
     async def _apply_command(self, command, now):
         rid, sent = command.get('request_id'), command.get('sent_at')
         if (not isinstance(rid, str) or not re.fullmatch(r'[0-9a-f]{32}', rid)
-                or type(sent) is not int or not -3 <= now.timestamp() - sent / 1000 <= 45):
-            return None
-        if rid == getattr(self, 'handled_id', None):
+                or type(sent) is not int or not -3 <= now.timestamp() - sent / 1000 <= COMMAND_LEASE_SECONDS):
             return None
         receipt = dict(request_id=rid, ok=True)
-        self.handled_id = rid
         try:
             if command.get('kind') == 'settings':
                 if rid != self.last_request:

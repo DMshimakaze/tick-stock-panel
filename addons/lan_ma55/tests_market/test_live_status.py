@@ -105,7 +105,6 @@ def test_host_error_is_not_reported_as_a_running_job(tmp_path, status):
         assert len(calls) == 1  # Failed endpoint checks cool down independently.
     finally:
         worker.http.close()
-        worker.publisher.close()
 
 
 @pytest.mark.parametrize(
@@ -118,7 +117,6 @@ def test_only_real_host_active_id_yields_busy(tmp_path, body, busy):
         assert worker.state["host_job_status"]["active_id"] == body["active_id"]
     finally:
         worker.http.close()
-        worker.publisher.close()
 
 
 def test_calendar_recheck_is_independent_from_metadata_day_and_bounded(tmp_path):
@@ -148,7 +146,6 @@ def test_calendar_recheck_is_independent_from_metadata_day_and_bounded(tmp_path)
     finally:
         worker.owner.close()
         worker.http.close()
-        worker.publisher.close()
 
 
 @pytest.mark.parametrize(
@@ -186,7 +183,6 @@ def test_host_network_and_json_failures_remain_visible(tmp_path, failure, reason
         assert worker.state["host_job_status"]["state"] == "IDLE"
     finally:
         worker.http.close()
-        worker.publisher.close()
 
 
 def test_market_arrival_is_not_a_blocked_analysis_and_scope_is_real(tmp_path):
@@ -292,9 +288,6 @@ def test_worker_scope_and_runtime_stage_at_the_sdk_http_boundary(tmp_path, monke
     from addons.lan_ma55.backend.focus_pool import FocusPool
     from addons.lan_ma55.backend.market_grid import BEIJING, points
     from addons.lan_ma55.backend.native15_owner import NativeOwner
-    from addons.lan_ma55.backend.result_publisher import (
-        COMMAND_ID, RECEIPT_ID, RUNTIME_ID, WORKBENCH_ID, Publisher, workbench_configs,
-    )
 
     day, now, target = "2026-11-13", "2026-11-13 10:52:00", "2026-11-13 10:45:00"
     if forced_stage in ("reserved", "reserved_retry"):
@@ -333,7 +326,7 @@ def test_worker_scope_and_runtime_stage_at_the_sdk_http_boundary(tmp_path, monke
         pool.apply([board], [dict(key=board,name="板块",symbols=symbols,source_ms=None,observed_ms=as_ms(now),
                                  proof="DC_MEMBER",run="scope-fixture",data_day="2026-11-12")],
                    expected_revision=0)
-    requests, published, done = [], {}, Event()
+    requests, done = [], Event()
     worker = worker_at(tmp_path, lambda r: httpx.Response(200, json={"active_id": None}))
     worker.settings.update(tickflow_api_key="synthetic", collection_symbols=[a, b])
     phase = {"error": "A", "reserved": "W", "reserved_retry": "A"}.get(forced_stage, forced_stage)
@@ -361,7 +354,7 @@ def test_worker_scope_and_runtime_stage_at_the_sdk_http_boundary(tmp_path, monke
             return httpx.Response(200, json={"data": {"000001.SH": {"timestamp": [as_ms(d) for d in sessions]}}})
         assert codes == [a]
         if forced_stage:
-            running = published[RUNTIME_ID]
+            running = worker.runtime_view
             assert (running["phase"], running["active_operation"], running["active_symbols"]) == (phase, operation, 1)
         if forced_stage == "error":
             return httpx.Response(401)
@@ -381,36 +374,40 @@ def test_worker_scope_and_runtime_stage_at_the_sdk_http_boundary(tmp_path, monke
     collector = source(tmp_path, vendor, host_busy=worker.host_busy)
     collector.scope = worker.active_scope
     monkeypatch.setattr(runtime, "Collector", lambda *args, **kwargs: collector)
-    worker.publisher.close()
-    command = dict(scope="chart-0",client_id=str(uuid4()),request_id=str(uuid4()),request_ms=as_ms(now),
+    command = dict(client_id=str(uuid4()),request_id=str(uuid4()),request_ms=as_ms(now),
                    payload_json=json.dumps(dict(symbol=b,timeframe="15m",source="focus")))
 
-    def official(request):
-        if request.url.path == "/api/ext-data":
-            return httpx.Response(200, json={"items": workbench_configs()})
-        table = request.url.path.split("/")[-2]
-        if request.method == "GET":
-            assert table == COMMAND_ID
-            return httpx.Response(200, json={"rows": [command]})
-        data = json.loads(request.content)["rows"]
-        published[table] = json.loads(data[0]["payload_json"])
-        if table == RUNTIME_ID:
-            states.append(published[table])
-        if table == WORKBENCH_ID:
-            summary = published[WORKBENCH_ID]["summary"]
-            if forced_stage or configured != "single" or summary["latest_saved_15m"] == target:
-                worker.stop.set()
-                done.set()
-        return httpx.Response(200, json={"ok": True})
+    def bridge_for(*args):
+        bridge = workbench_bridge.WorkbenchBridge(*args)
+        assert bridge.submit("chart", command) == "chart-0"
+        return bridge
 
-    worker.publisher = Publisher("http://localhost", transport=httpx.MockTransport(official))
+    publish_runtime, publish = worker.publish_runtime, worker.publish
+
+    def record_runtime(**kwargs):
+        publish_runtime(**kwargs)
+        if not states or states[-1] is not worker.runtime_view:
+            states.append(worker.runtime_view)
+
+    def record_view(schedules):
+        publish(schedules)
+        if worker.view and (forced_stage or configured != "single" or
+                            worker.view["summary"]["latest_saved_15m"] == target):
+            worker.stop.set()
+            done.set()
+
+    monkeypatch.setattr(runtime, "WorkbenchBridge", bridge_for)
+    monkeypatch.setattr(worker, "publish_runtime", record_runtime)
+    monkeypatch.setattr(worker, "publish", record_view)
     worker.start()
     arrived = done.wait(8)
     worker.close()
     assert arrived, worker.state.get("error")
-    assert published[RECEIPT_ID]["status"] == "OUTSIDE_FOCUS"
-    assert published[WORKBENCH_ID]["summary"]["expected"] == (1 if configured == "single" else 0)
-    assert [row["symbol"] for row in published[WORKBENCH_ID]["rows"]] == ([a] if configured == "single" else [])
+    reply = worker.bridge.receipt("chart-0", command["client_id"], command["request_id"], command["request_ms"])
+    assert json.loads(reply["payload_json"])["status"] == "OUTSIDE_FOCUS"
+    view = json.loads(worker.view_json)
+    assert view["summary"]["expected"] == (1 if configured == "single" else 0)
+    assert [row["symbol"] for row in view["rows"]] == ([a] if configured == "single" else [])
     assert states[-1]["phase"] == "STOPPED" and states[-1]["worker_alive"] is False
     assert states[-1]["active_symbols"] is None
     if forced_stage == "error":
@@ -448,7 +445,6 @@ def test_rollover_retires_live_flag_only_for_advanced_frames(tmp_path):
     assert worker.analyze_queue[symbol] == {"15m": False, "30m": True}
     worker.enqueue_analysis([symbol], ("15m",), live=True)
     assert worker.analyze_queue[symbol]["15m"] is True
-    worker.publisher.close()
     worker.http.close()
 
 
@@ -461,6 +457,7 @@ def test_completed_minute_reaches_analysis_before_older_daily_weekly_work(tmp_pa
     with sqlite3.connect(":memory:") as db:
         db.execute("CREATE TABLE native15_timing(at TEXT,stage TEXT,symbols INTEGER,scan_ms REAL)")
         worker.owner = SimpleNamespace(conn=db)
+        worker.bridge = SimpleNamespace(consume=lambda *_: None)
         worker.observations = SimpleNamespace(
             refresh=lambda symbols, *_, frames, live: seen.append((symbols, frames, live)) or True)
         worker.enqueue_analysis(["600000.SH"], ("daily", "weekly"), live=True)
@@ -469,56 +466,50 @@ def test_completed_minute_reaches_analysis_before_older_daily_weekly_work(tmp_pa
         assert seen == [(["000001.SZ"], ("15m",), True)]
         worker.analyze_next([], {}, [], t)
         assert seen[1:] == [(["600000.SH"], ("daily", "weekly"), True), (["000001.SZ"], ("30m",), True)]
-    worker.publisher.close()
     worker.http.close()
 
 
-def test_focus_publication_failure_retries_the_same_committed_view(tmp_path):
+def test_focus_encoding_failure_keeps_the_last_snapshot_and_recovers(tmp_path, monkeypatch):
     import json
+    from addons.lan_ma55.backend import runtime
     from addons.lan_ma55.backend.daily_store import DailyStore
     from addons.lan_ma55.backend.exchange_sessions import frame_schedules
     from addons.lan_ma55.backend.dc_focus_owner import DCFocusOwner
     from addons.lan_ma55.backend.native15_owner import NativeOwner
     from addons.lan_ma55.backend.observations import Observations
-    from addons.lan_ma55.backend.result_publisher import Publisher, WORKBENCH_ID
     from addons.lan_ma55.backend.runtime_status import completed_targets
-    from addons.lan_ma55.backend.workbench_bridge import WorkbenchBridge
 
     worker = worker_at(tmp_path, lambda r: httpx.Response(200, json={"active_id": None}))
-    worker.publisher.close()
-    failure, published = True, []
-    def official(request):
-        assert request.url.path.endswith(WORKBENCH_ID + "/ingest")
-        if failure:
-            return httpx.Response(500)
-        published.append(json.loads(json.loads(request.content)["rows"][0]["payload_json"]))
-        return httpx.Response(200, json={})
+    def fail(_view):
+        raise ValueError("projection has an invalid number")
 
-    worker.publisher = Publisher("http://localhost", transport=httpx.MockTransport(official))
     with NativeOwner(worker.folder / "state.sqlite3") as owner:
         worker.owner, worker.store = owner, owner.market
         worker.focus = DCFocusOwner(owner, None, None, worker.stop)
         worker.observations = Observations(worker.store, DailyStore(owner.conn))
-        worker.bridge = WorkbenchBridge(owner, worker.focus, worker.observations, worker.publisher)
-        worker.bridge_prepared = True
         sessions = ["2026-11-13"]
         schedules, _ = frame_schedules(sessions, "2026-11-13 16:00:00")
         worker.targets, worker.market_day = completed_targets(schedules), sessions[-1]
         try:
             worker.publish(schedules)
-            assert worker.state["publisher_error"]
-            assert not published
+            previous = worker.view_json
             result_id = worker.view["result_id"]
-            failure = False
+            worker.view_dirty, worker.last_publication = True, 0
+            with monkeypatch.context() as patch:
+                patch.setattr(runtime, "encoded", fail)
+                worker.publish(schedules)
+            assert worker.state["publisher_error"]
+            assert worker.view_json == previous
+            assert worker.published_view["id"] == result_id
             worker.last_publication = 0
             worker.publish(schedules)
             assert worker.state["publisher_error"] is None
-            assert published[0]["focus"]["revision"] == worker.focus.snapshot["revision"] == 0
-            assert published[0]["result_id"] == result_id
+            recovered = json.loads(worker.view_json)
+            assert recovered["focus"]["revision"] == worker.focus.snapshot["revision"] == 0
+            assert recovered["result_id"] == worker.published_view["id"] != result_id
         finally:
             worker.focus.source.close()
             worker.http.close()
-            worker.publisher.close()
 
 
 @pytest.mark.parametrize('phase,reason,operation', [
@@ -605,7 +596,6 @@ def test_restart_restores_actual_total_and_cold_http_budgets(tmp_path,factor_req
     finally:
         c.close()
         worker.http.close()
-        worker.publisher.close()
 
 
 def test_restart_preserves_supplier_retry_after_for_the_shared_pool(tmp_path):
@@ -629,4 +619,3 @@ def test_restart_preserves_supplier_retry_after_for_the_shared_pool(tmp_path):
     finally:
         c.close()
         worker.http.close()
-        worker.publisher.close()

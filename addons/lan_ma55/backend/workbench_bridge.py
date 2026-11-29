@@ -1,32 +1,20 @@
 """Versioned Page SDK command and receipt projections serviced by the sole owner."""
 
 import json
-import re
+from threading import Lock
 from time import time, time_ns
-from uuid import UUID
 
 from .focus_pool import SYMBOL
 from .market_grid import CAPACITY, wall
 from .market_store import encoded
 from .multiframe_core.multiframe import TIMEFRAMES
 from .native15_owner import candidates_page
-from .result_publisher import (
-    COMMAND_ID,
-    COMMAND_LEASE_MS,
-    COMMAND_SLOTS,
-    RECEIPT_ID,
-    WORKBENCH_ID,
-)
 from .store import read_page
 
-SLOT = re.compile(r"(edit|chart|history|members)-(\d{1,2})")
-
-
-def _identity(value):
-    try:
-        return str(UUID(value, version=4)) == value
-    except (TypeError, AttributeError, ValueError):
-        return False
+COMMAND_SLOTS = 16
+COMMAND_LEASE_MS = 90_000
+ID_PATTERN = r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+SLOT_PATTERN = r"^(edit|chart|history|members)-(?:[0-9]|1[0-5])$"
 
 
 def focus_view(focus, market_day):
@@ -34,40 +22,74 @@ def focus_view(focus, market_day):
 
 
 class WorkbenchBridge:
-    def __init__(self, owner, focus, observations, publisher):
+    def __init__(self, owner, focus, observations):
         self.owner, self.focus, self.observations = owner, focus, observations
-        self.publisher = publisher
-        self.published = {}
+        self.lock = Lock()
+        self.commands = {}
+        self.replies = {}
         self.previews = {}
-        self.last_view = None
+        self.edits = {}
+        for i in range(COMMAND_SLOTS):
+            scope = f"edit-{i}"
+            if reply := owner.meta(f"focus_command_receipt.{scope}"):
+                self.edits[(reply["client_id"], reply["request_id"])] = reply
 
-    def publish(self, payload):
-        current = encoded(payload)
-        if self.last_view != current:
-            self.publisher.ingest(WORKBENCH_ID, [dict(scope="lan.ma55", payload_json=current)])
-            self.last_view = current
+    def submit(self, kind, request):
+        now = int(time() * 1000)
+        if not 0 <= now - request["request_ms"] < COMMAND_LEASE_MS:
+            raise ValueError("工作台请求已过期")
+        slots = [f"{kind}-{i}" for i in range(COMMAND_SLOTS)]
+        with self.lock:
+            active = {slot: row for slot in slots
+                      if (row := self.commands.get(slot)) and now - row["request_ms"] < COMMAND_LEASE_MS}
+            scope = next((slot for slot, row in active.items() if row["client_id"] == request["client_id"]), None)
+            if scope is None:
+                scope = next((slot for slot in slots if slot not in active), None)
+            if scope is None:
+                raise ValueError("工作台会话已满，请稍后重试")
+            row = dict(request, scope=scope)
+            if prior := active.get(scope):
+                if prior["request_id"] == row["request_id"]:
+                    if prior != row:
+                        raise ValueError("工作台请求标识已使用")
+                    return scope
+                if prior["request_ms"] > row["request_ms"]:
+                    raise ValueError("工作台请求已被更新")
+            self.commands[scope] = row
+            self.replies.pop(scope, None)
+            return scope
+
+    def receipt(self, scope, client_id, request_id, request_ms):
+        if not 0 <= int(time() * 1000) - request_ms < COMMAND_LEASE_MS:
+            return None
+        with self.lock:
+            reply = self.replies.get(scope)
+        if reply and (reply["client_id"], reply["request_id"], reply["request_ms"]) == (
+            client_id, request_id, request_ms,
+        ):
+            return reply
 
     def consume(self, market_day, sessions, schedules, weeks):
-        rows = self.publisher.rows(COMMAND_ID, 4 * COMMAND_SLOTS)
-        received = int(time() * 1000)
-        replies = []
-        ordered = sorted(rows, key=lambda r: not str(r.get("scope")).startswith("edit-"))
+        with self.lock:
+            rows = [row for scope, row in self.commands.items() if scope not in self.replies]
+        ordered = sorted(rows, key=lambda row: not row["scope"].startswith("edit-"))
         for row in ordered:
-            scope = row.get("scope")
-            slot = SLOT.fullmatch(scope or "")
-            request_ms = row.get("request_ms")
-            if (not slot or not 0 <= int(slot[2]) < COMMAND_SLOTS or
-                    type(request_ms) is not int or not 0 <= received - request_ms < COMMAND_LEASE_MS or
-                    not _identity(row.get("client_id")) or not _identity(row.get("request_id"))):
+            scope, request_ms = row["scope"], row["request_ms"]
+            if not 0 <= int(time() * 1000) - request_ms < COMMAND_LEASE_MS:
                 continue
+            with self.lock:
+                if self.commands[scope] is not row:
+                    continue
+            kind = scope.split("-", 1)[0]
             identity = (row["client_id"], row["request_id"])
-            if self.published.get(scope) == identity:
-                continue
-            kind = slot[1]
-            prior = self.owner.meta(f"focus_command_receipt.{scope}") if kind == "edit" else None
-            if prior and (prior["client_id"], prior["request_id"]) == identity:
-                replies.append(prior)
-                continue
+            if kind == "edit":
+                # After a restart the same client can receive a different slot.
+                prior = self.edits.get(identity)
+                if prior is not None:
+                    with self.lock:
+                        if self.commands[scope] is row:
+                            self.replies[scope] = dict(prior, scope=scope, request_ms=request_ms)
+                    continue
             try:
                 args = json.loads(row["payload_json"])
                 if not isinstance(args, dict):
@@ -96,9 +118,9 @@ class WorkbenchBridge:
                     if type(offset) is not int or offset < 0:
                         raise ValueError("INVALID_HISTORY_PAGE")
                     result = read_page(self.owner.market.path, "events", limit=50, offset=offset)
-                    names = self.owner.archive_market.universe({row["symbol"] for row in result["rows"]})
-                    for row in result["rows"]:
-                        row["name"] = names.get(row["symbol"], {}).get("name")
+                    names = self.owner.archive_market.universe({event["symbol"] for event in result["rows"]})
+                    for event in result["rows"]:
+                        event["name"] = names.get(event["symbol"], {}).get("name")
                 else:
                     result = self.chart(args, sessions, schedules, weeks)
             except (KeyError, TypeError, ValueError):
@@ -108,10 +130,12 @@ class WorkbenchBridge:
             if kind == "edit":
                 with self.owner.conn:
                     self.owner.set_meta(f"focus_command_receipt.{scope}", reply)
-            replies.append(reply)
-        if replies:
-            self.publisher.ingest(RECEIPT_ID, replies)
-            self.published.update({r["scope"]: (r["client_id"], r["request_id"]) for r in replies})
+                self.edits[identity] = reply
+                if len(self.edits) > 4 * COMMAND_SLOTS:
+                    del self.edits[next(iter(self.edits))]
+            with self.lock:
+                if self.commands[scope] is row:
+                    self.replies[scope] = reply
 
     def chart(self, args, sessions, schedules, weeks):
         symbol, timeframe = args.get("symbol"), args.get("timeframe")

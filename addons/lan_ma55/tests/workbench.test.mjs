@@ -8,7 +8,7 @@ import { activationAccess, activationResults } from '../src/activation_results.m
 import { filterRows } from '../src/stock_matrix.mjs';
 import extension from '../src/extension.mjs';
 import { mountWorkbench } from '../src/workbench.mjs';
-import { COMMAND, RECEIPT, RUNTIME, WORKBENCH, createWorkbenchIO, deepLink, TIMEFRAMES } from '../src/workbench_data.mjs';
+import { createWorkbenchIO, deepLink, TIMEFRAMES } from '../src/workbench_data.mjs';
 
 const tick = () => new Promise(resolve => setTimeout(resolve, 20));
 const board = { key: 'cn_concept:886054.TI', name: '光刻机' };
@@ -21,86 +21,87 @@ const empty = { revision: 0, sectors: [], members: {}, catalog: [board, related]
   aliases: { [related.key]: related.aliases }, groups: [], taxonomy: { run: 'verified' } };
 const summary = { expected: 0, ready_symbols: 0, candidate_symbols: 0, blocked_symbols: 0, target_15m: time };
 
-test('transient Ext Data read while a receipt is written keeps the original command', async () => {
-  let submitted, writes = 0, polls = 0;
+function pageApi({ view = () => null, runtime = () => null, submit }) {
+  const scopes = new Map(), receipts = new Map();
+  const reply = (command, result) => {
+    receipts.set(command.request_id, { ...command, payload_json: JSON.stringify(result) });
+  };
+  return { async extensionRequest(id, path, options) {
+    assert.equal(id, 'lan.ma55');
+    if (path === 'v1/workbench') return view();
+    if (path === 'v1/runtime') return runtime();
+    if (path === 'v1/commands') {
+      assert.equal(options.method, 'POST');
+      const { kind, ...body } = JSON.parse(options.body);
+      const client = kind + body.client_id;
+      if (!scopes.has(client)) scopes.set(client, `${kind}-${scopes.size}`);
+      const scope = scopes.get(client);
+      await submit({ ...body, scope }, reply);
+      return { scope };
+    }
+    assert.match(path, /^v1\/receipts\//);
+    const query = new URLSearchParams(path.split('?')[1]);
+    return receipts.get(query.get('request_id')) ?? null;
+  } };
+}
+
+test('an unmatched receipt does not complete another command', async () => {
+  let submitted, polls = 0;
   const api = {
-    async extDataRows(id) {
-      if (id === COMMAND) return { rows: submitted ? [submitted] : [] };
-      if (id !== RECEIPT) throw Error('unexpected table');
-      if (++polls === 1) throw Object.assign(Error('500 Internal Server Error'), { status: 500 });
-      return { rows: [{ ...submitted, payload_json: JSON.stringify({ ok: true, rows: [] }) }] };
-    },
-    async extDataIngest(id, { rows }) {
-      assert.equal(id, COMMAND);
-      writes++;
-      [submitted] = rows;
+    async extensionRequest(id, path, options) {
+      assert.equal(id, 'lan.ma55');
+      if (path === 'v1/commands') {
+        assert.equal(submitted, undefined);
+        submitted = { ...JSON.parse(options.body), scope: 'members-0' };
+        return { scope: submitted.scope };
+      }
+      assert.match(path, /^v1\/receipts\/members-0\?/);
+      const client_id = ++polls === 1 ? randomUUID() : submitted.client_id;
+      return { ...submitted, client_id, payload_json: JSON.stringify({ ok: true, rows: [] }) };
     },
   };
   const io = createWorkbenchIO(api, { uuid: randomUUID, wait: async () => {} });
   try {
     assert.deepEqual(await io.submit('members', { board: board.key }), { ok: true, rows: [] });
-    assert.equal(writes, 1);
     assert.equal(polls, 2);
   } finally { io.dispose(); }
 });
 
-test('two clients serialize command ingests without locking receipt polling', async () => {
-  const commands = new Map(), replies = new Map();
-  let queue = Promise.resolve(), active = 0, peak = 0;
-  const locks = {
-    request(name, fn) {
-      assert.equal(name, COMMAND);
-      const result = queue.then(fn);
-      queue = result.catch(() => {});
-      return result;
-    },
-  };
-  const api = {
-    async extDataRows(id) {
-      return { rows: [...(id === COMMAND ? commands : replies).values()] };
-    },
-    async extDataIngest(id, { rows: [row] }) {
-      assert.equal(id, COMMAND);
-      peak = Math.max(peak, ++active);
+test('two clients can submit concurrently with separate receipts', async () => {
+  const clients = new Set();
+  const api = pageApi({
+    async submit(command, reply) {
+      clients.add(command.client_id);
       await tick();
-      active--;
-      commands.set(row.scope, row);
-      replies.set(row.scope, { ...row, payload_json: row.payload_json });
+      reply(command, JSON.parse(command.payload_json));
     },
-  };
-  const windows = [createWorkbenchIO(api, { uuid: randomUUID, locks }),
-    createWorkbenchIO(api, { uuid: randomUUID, locks })];
+  });
+  const windows = [createWorkbenchIO(api, { uuid: randomUUID }),
+    createWorkbenchIO(api, { uuid: randomUUID })];
   try {
     const results = await Promise.all(windows.map((io, i) => io.submit('edit', { draft: i })));
     assert.deepEqual(results, [{ draft: 0 }, { draft: 1 }]);
-    assert.equal(peak, 1);
-    assert.equal(commands.size, 2);
+    assert.equal(clients.size, 2);
   } finally { windows.forEach(io => io.dispose()); }
 });
 
 test('confirmed focus handles the draft and offers explicit local alias matches for manual confirmation', async () => {
   const dom = new JSDOM('<div id="mount"></div>', { url: 'http://localhost/', pretendToBeVisual: true });
-  const { document } = dom.window, calls = [], commands = new Map(), replies = [];
+  const { document } = dom.window, calls = [], replies = [];
   const saved = { ...empty, revision: 1, sectors: [{ ...board, symbols: ['600000.SH'] }], members: { '600000.SH': [board.key] } };
   let focus = empty;
-  const api = {
-    async extDataRows(id) {
-      if (id === COMMAND) return { rows: [...commands.values()] };
-      if (id === RECEIPT) return { rows: replies };
-      if (id === RUNTIME) return { rows: [] };
-      assert.equal(id, WORKBENCH);
-      return { rows: [{ payload_json: JSON.stringify({ focus, rows: [], summary, state: { phase: 'SCOPE_PAUSED' } }) }] };
-    },
-    async extDataIngest(id, { rows }) {
-      assert.equal(id, COMMAND);
-      const command = rows[0], args = JSON.parse(command.payload_json);
-      calls.push(args); commands.set(command.scope, command);
+  const api = pageApi({
+    view: () => ({ result_id: 'r' + focus.revision, focus, rows: [], summary, state: { phase: 'SCOPE_PAUSED' } }),
+    submit(command, reply) {
+      const args = JSON.parse(command.payload_json);
+      calls.push(args);
       const payload = args.action === 'preview' ? { ok: true, added: 1, removed: 0, retained: 0,
         total_memberships: 1, unique_symbols: 1, preview_id: command.request_id }
         : { ok: true, focus: (focus = saved) };
-      replies.push({ ...command, payload_json: JSON.stringify(payload) });
+      replies.push(command);
+      reply(command, payload);
     },
-  };
+  });
   const dispose = mountWorkbench(document.querySelector('#mount'), { api }, { ioOptions: { uuid: randomUUID } });
   try {
     await tick();
@@ -138,10 +139,11 @@ test('publication failure preserves the last data and missing publication begins
   const dom = new JSDOM('<div id="mount"></div>', { url: 'http://localhost/', pretendToBeVisual: true });
   const { document } = dom.window;
   let response;
-  const api = { async extDataRows() {
+  const current = () => {
     if (response instanceof Error) throw response;
-    return { rows: response ? [{ payload_json: JSON.stringify(response) }] : [] };
-  } };
+    return response ?? null;
+  };
+  const api = pageApi({ view: current, runtime: () => { current(); return null; } });
   const dispose = mountWorkbench(document.querySelector('#mount'), { api }, { ioOptions: { uuid: randomUUID } });
   const clickRefresh = () => document.querySelector('[data-act="refresh"]').click();
   try {
@@ -149,7 +151,7 @@ test('publication failure preserves the last data and missing publication begins
     assert.match(document.querySelector('[data-role="stocks"]').textContent, /等待后台发布/);
     assert.equal(document.querySelector('[data-role="coverage"]').textContent, '—');
     assert.equal(document.querySelector('[data-role="progress"]').hidden, true);
-    response = { focus: empty, rows: [row('510300.SH', 'ETF')], summary: { ...summary, expected: 1 },
+    response = { result_id: 'r1', focus: empty, rows: [row('510300.SH', 'ETF')], summary: { ...summary, expected: 1 },
       state: { phase: 'WAITING_NEXT_15M' } };
     clickRefresh();
     await tick();
@@ -171,10 +173,7 @@ test('a stage change polls status only and a result change preserves the selecte
   let state = { result_id: 'a', phase: 'B', worker_alive: true, status_at_ms: Date.now(), focus_revision: 1,
     taxonomy_run: 'verified', scope_count: 1, active_operation: 'COLLECTING_NATIVE15', active_symbols: 1 };
   dom.window.setInterval = callback => { poll = callback; };
-  const api = { async extDataRows(id) {
-    if (id === WORKBENCH) reads++;
-    return { rows: [{ payload_json: JSON.stringify(id === RUNTIME ? state : result) }] };
-  } };
+  const api = pageApi({ view() { reads++; return result; }, runtime: () => state });
   const dispose = mountWorkbench(document.querySelector('#mount'), { api }, { ioOptions: { uuid: randomUUID } });
   try {
     await tick();
@@ -209,28 +208,24 @@ test('row click and six-period switching ignore the obsolete chart receipt', asy
   const dom = new JSDOM('<div id="mount"></div>', { url: 'http://localhost/', pretendToBeVisual: true });
   const { document } = dom.window;
   const a = '600000.SH', b = '000001.SZ', rows = [row(a, '第一只'), row(b, '第二只')];
-  const commands = new Map(), replies = [], chartRequests = [], shown = [];
-  const api = {
-    async extDataRows(id) {
-      if (id === COMMAND) return { rows: [...commands.values()] };
-      if (id === RECEIPT) return { rows: replies };
-      return { rows: [{ payload_json: JSON.stringify({ focus: {
+  const commands = [], chartRequests = [], shown = [];
+  const api = pageApi({
+    view: () => ({ result_id: 'r1', focus: {
         ...empty, revision: 1, sectors: [{ ...board, symbols: [a, b] }], members: { [a]: [board.key], [b]: [board.key] },
-      }, rows, summary: { ...summary, expected: 2 }, state: {} }) }] };
-    },
-    async extDataIngest(id, body) {
-      assert.equal(id, COMMAND);
-      const command = body.rows[0], args = JSON.parse(command.payload_json);
-      chartRequests.push(args); commands.set(command.scope, command);
+      }, rows, summary: { ...summary, expected: 2 }, state: {} }),
+    submit(command, reply) {
+      const args = JSON.parse(command.payload_json);
+      chartRequests.push(args);
+      commands.push(command);
       if (args.symbol === b) {
-        for (const request of [command, ...(replies.length ? [] : commands.values())]) {
+        for (const request of commands) {
           const select = JSON.parse(request.payload_json);
-          replies.push({ ...request, payload_json: JSON.stringify({ ...select, bars: [{ ...bar, close: select.symbol === b ? 11 : 999 }],
-            grid: [time], events: [], asof: time, status: 'READY' }) });
+          reply(request, { ...select, bars: [{ ...bar, close: select.symbol === b ? 11 : 999 }],
+            grid: [time], events: [], asof: time, status: 'READY' });
         }
       }
     },
-  };
+  });
   const fakeChart = () => ({ update(model) { shown.push([model.period, model.bars[0].close]); },
     focus() {}, dispose() {}, setLevels() {} });
   const dispose = mountWorkbench(document.querySelector('#mount'), { api }, {
@@ -321,23 +316,17 @@ test('confirmed rows use exact chart anchors and moving average toggles consume 
     activation_targets: targets, rows: entries };
   const runtime = { result_id: 'r1', focus_revision: 1, taxonomy_run: 'verified', market_day: day,
     scope_count: 2, activation_targets: targets, worker_alive: true, status_at_ms: Date.now() };
-  const commands = new Map(), replies = [], requested = [], visible = [];
+  const requested = [], visible = [];
   const bars = [early, time].map((timestamp, index) => ({ ...bar, timestamp, close: 10 + index,
     ...Object.fromEntries(Object.keys(AVERAGE_COLORS).map(n => [`ma${n}`, index ? 10 : null])) }));
-  const api = {
-    async extDataRows(id) {
-      if (id === COMMAND) return { rows: [...commands.values()] };
-      if (id === RECEIPT) return { rows: replies };
-      return { rows: [{ payload_json: JSON.stringify(id === RUNTIME ? runtime : view) }] };
-    },
-    async extDataIngest(id, { rows: [command] }) {
-      assert.equal(id, COMMAND);
-      commands.set(command.scope, command);
+  const api = pageApi({
+    view: () => view, runtime: () => runtime,
+    submit(command, reply) {
       const request = JSON.parse(command.payload_json);
       requested.push(request);
-      replies.push({ ...command, payload_json: JSON.stringify({ ...request, bars, events, asof: time, status: 'READY' }) });
+      reply(command, { ...request, bars, events, asof: time, status: 'READY' });
     },
-  };
+  });
   const fakeChart = (el, readout) => ({ update(model) { readout(model.bars.at(-1)); },
     setAverageVisible(period, value) { visible.push([period, value]); }, focus() {}, setLevels() {}, dispose() {} });
   const dispose = mountWorkbench(document.querySelector('#mount'), { api }, {
@@ -408,21 +397,17 @@ test('saved directions stay flat while the full matrix can expand industry level
   const runtime = { result_id: 'r1', focus_revision: 1, taxonomy_run: 'verified', market_day: day, scope_count: 4,
     activation_targets: targets, worker_alive: true, status_at_ms: Date.now(),
     coverage: { expected: 4, blocking_by_timeframe: { '15m': { GAP_IN_REPLAY_WINDOW: 2 } } } };
-  const commands = new Map(), replies = new Map(), requests = [], previews = [];
-  const api = {
-    async extDataRows(id) {
-      if (id === COMMAND || id === RECEIPT) return { rows: [...(id === COMMAND ? commands : replies).values()] };
-      return { rows: [{ payload_json: JSON.stringify(id === RUNTIME ? runtime : view) }] };
-    },
-    async extDataIngest(id, { rows: [command] }) {
+  const requests = [], previews = [];
+  const api = pageApi({
+    view: () => view, runtime: () => runtime,
+    submit(command, reply) {
       const request = JSON.parse(command.payload_json);
       requests.push(request);
-      commands.set(command.scope, command);
-      replies.set(command.scope, { ...command, payload_json: JSON.stringify({ ...request, bars: [bar], asof: time,
+      reply(command, { ...request, bars: [bar], asof: time,
         diagnostic: request.symbol === missing ? { target: time, reason: 'GAP_IN_REPLAY_WINDOW',
-          missing_raw: [time, time], queue: 'COOLING', retry_at: `${day} 16:00:00` } : null }) });
+          missing_raw: [time, time], queue: 'COOLING', retry_at: `${day} 16:00:00` } : null });
     },
-  };
+  });
   const dispose = mountWorkbench(document.querySelector('#mount'), { api, ui: { openStockPreview: p => previews.push(p) } }, {
     ioOptions: { uuid: randomUUID, wait: () => tick() }, makeChart: () => ({ update() {}, setLevels() {}, dispose() {} }),
   });

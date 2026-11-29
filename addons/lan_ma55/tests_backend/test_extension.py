@@ -1,6 +1,7 @@
 import sys
-from time import monotonic, sleep
+from time import monotonic, sleep, time
 from types import SimpleNamespace
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -50,7 +51,9 @@ def test_official_install_start_disable_uninstall_preserve_derived_data(
     sys.path.insert(0, str(ROOT / "backend"))
     from app.extensions.packages import ExtensionPackageStore
 
-    archive = build(tmp_path / "package.zip")
+    page = tmp_path / "page.mjs"
+    page.write_text("export default {id:'lan.ma55',apiVersion:1,routes:[]};", encoding="utf-8")
+    archive = build(tmp_path / "package.zip", page=page)
     folder = tmp_path / "host data with spaces"
     packages = ExtensionPackageStore(folder)
     preview = packages.inspect(archive.read_bytes())
@@ -66,6 +69,20 @@ def test_official_install_start_disable_uninstall_preserve_derived_data(
         sleep(.02)
     assert status["phase"] == "SCOPE_PAUSED"
     assert status["worker_alive"]
+    base = "/api/extensions/lan.ma55/v1"
+    command = dict(kind="chart", client_id=str(uuid4()), request_id=str(uuid4()),
+                   request_ms=int(time() * 1000), payload_json='{"symbol":"600000.SH","timeframe":"15m"}')
+    assert client.post(f"{base}/commands", json=dict(command, request_id="bad")).status_code == 422
+    assert client.post(f"{base}/commands", json=dict(command, payload_json=" " * 65_537)).status_code == 422
+    sent = client.post(f"{base}/commands", json=command)
+    assert sent.status_code == 202
+    receipt = f'{base}/receipts/{sent.json()["scope"]}'
+    identity = {key: command[key] for key in ("client_id", "request_id", "request_ms")}
+    deadline = monotonic() + 5
+    while (reply := client.get(receipt, params=identity).json()) is None and monotonic() < deadline:
+        sleep(.02)
+    assert reply is not None and "OUTSIDE_FOCUS" in reply["payload_json"]
+    assert client.get(receipt, params=dict(identity, client_id=str(uuid4()))).json() is None
     for module in list(sys.modules.values()):
         if getattr(module, "EXTENSION_ID", None)=="lan.ma55" and getattr(module, "worker", None):
             module.worker.close()

@@ -121,7 +121,6 @@ export function mountPage(el, ctx, { read, preview = false } = {}) {
   let command = null;
   let seenEvent = null;
   const historyCache = new Map();
-  const lockWait = new AbortController();
   const settings = settingsDialog(root, values =>
     send('settings', { values, revision: latest.settings_revision }));
 
@@ -222,7 +221,6 @@ export function mountPage(el, ctx, { read, preview = false } = {}) {
   function finish(reply) {
     const current = command;
     command = null;
-    current?.release?.();
     if (!current || disposed) return;
     if (current.kind === 'settings') {
       settings.finish(reply.ok, reply.ok ? '后台已保存，设置已生效' : reply.error);
@@ -264,14 +262,14 @@ export function mountPage(el, ctx, { read, preview = false } = {}) {
     busy = true;
     clearTimeout(timer);
     try {
-      if (command?.ready) {
+      if (command) {
         if (Date.now() >= command.expires) {
           finish({ ok: false, error: '后台回执超时，请刷新后重试' });
         } else if (!command.sent) {
           await api.send(command.payload);
           if (command) command.sent = true;
         } else {
-          const reply = await api.receipt();
+          const reply = await api.receipt(command.payload.request_id);
           if (command && reply?.request_id === command.payload.request_id) {
             if (command.kind === 'settings' && reply.ok) {
               await readView();
@@ -286,7 +284,7 @@ export function mountPage(el, ctx, { read, preview = false } = {}) {
             }
           }
         }
-      } else if (!command) {
+      } else {
         await readView();
       }
     } catch (error) {
@@ -299,27 +297,17 @@ export function mountPage(el, ctx, { read, preview = false } = {}) {
       busy = false;
       if (!preview && !disposed) {
         const liveInterval = (latest?.settings?.refresh_seconds ?? 5) * 1000;
-        queue(command?.ready ? 900 : failure || latest?.mode !== 'LIVE' ? 6000 : liveInterval);
+        queue(command ? 900 : failure || latest?.mode !== 'LIVE' ? 6000 : liveInterval);
       }
     }
   }
 
   function send(kind, values) {
     if (command || disposed || preview) return false;
-    command = { kind };
-    const dispatch = () => new Promise(resolve => {
-      if (disposed) return resolve();
-      const now = Date.now();
-      Object.assign(command, { ready: true, release: resolve, expires: now + 20_000,
-        payload: { kind, request_id: requestId(), sent_at: now, ...values } });
-      queue(0);
-    });
-    if (navigator.locks) {
-      navigator.locks.request('market.volpulse.command', { signal: lockWait.signal }, dispatch)
-        .catch(() => { if (!disposed) finish({ ok: false, error: '页面请求未能取得写入顺序' }); });
-    } else {
-      dispatch();
-    }
+    const now = Date.now();
+    command = { kind, expires: now + 20_000,
+      payload: { kind, request_id: requestId(), sent_at: now, ...values } };
+    queue(0);
     render();
     return true;
   }
@@ -372,8 +360,6 @@ export function mountPage(el, ctx, { read, preview = false } = {}) {
   refresh();
   return () => {
     disposed = true;
-    lockWait.abort();
-    command?.release?.();
     clearTimeout(timer);
     clearTimeout(toastTimer);
     content.removeEventListener('click', click);

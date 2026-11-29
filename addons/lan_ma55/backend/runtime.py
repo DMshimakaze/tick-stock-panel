@@ -30,7 +30,6 @@ from .native15_shadow import SOURCE as NATIVE_SOURCE
 from .native15_store import in_verified_halt
 from .observations import Observations
 from .request_budget import WINDOW_SECONDS, CollectionStopped, RequestDeferred, RollingBudget
-from .result_publisher import RUNTIME_ID, Publisher
 from .runtime_status import completed_targets, observation_summary, runtime_projection
 from .workbench_bridge import WorkbenchBridge, focus_view
 from .worker_lease import ProcessLease
@@ -87,18 +86,18 @@ class Worker:
         self.store = self.owner = self.collector = self.focus = None
         self.market_rejected = False
         self.view = None
+        self.view_json = self.runtime_view = None
+        self.bridge = None
         self.minute_limit = min(int(settings.get("minute_requests_per_minute", 8)), 12)
         self.cold_budget = RollingBudget(int(settings.get("cold_requests_per_minute", 2)))
         self.state = dict(
-            version="0.13.14", api_version=1, phase="STARTING", active_operation="IDLE",
+            version="0.13.16", api_version=1, phase="STARTING", active_operation="IDLE",
             backend_scanning=False, rule_version=VERSION, source_id=NATIVE_SOURCE,
             source="TickFlow 15m / 1d", database="user_data/lan_ma55/state.sqlite3",
             database_connected=False, capacities=dict(CAPACITY), error=None,
             started_at=str(now_cn()), collection_scope="VERIFIED_DC_FOCUS",
             minute_request_limit=self.minute_limit, cold_request_limit=self.cold_budget.limit,
         )
-        credentials = dict(session=settings.get("api_session"))
-        self.publisher = Publisher(settings["api_base"], settings.get("api_token"), **credentials)
         self.http = httpx.Client(
             base_url=settings["api_base"], timeout=5, trust_env=False,
             cookies={"tf_session": settings["api_session"]} if settings.get("api_session") else {},
@@ -107,12 +106,10 @@ class Worker:
         self.last_commands = self.last_publication = 0
         self.host_retry_at = self.host_failures = 0
         self.host_failure_reason = None
-        self.bridge_prepared = False
-        self.bridge_retry = 0
         self.targets, self.market_day = {}, None
         self.view_input, self.published_view = None, None
         self.view_dirty, self.view_sequence = True, 0
-        self.last_runtime, self.last_heartbeat, self.runtime_retry = None, 0, 0
+        self.last_runtime, self.last_heartbeat = None, 0
         self.analyze_queue = OrderedDict()
         self.analysis_scope, self.analysis_targets = set(), {}
         self.analysis_calendar = None
@@ -219,17 +216,6 @@ class Worker:
         ))
         return sessions
 
-    def prepare_bridge(self):
-        if not self.bridge_prepared and monotonic() >= self.bridge_retry:
-            self.bridge_retry = monotonic() + 15
-            try:
-                self.publisher.prepare()
-            except (httpx.HTTPError, ValueError):
-                self.report(publisher_error="工作台扩展数据尚未就绪")
-            else:
-                self.bridge_prepared = True
-                self.report(publisher_error=None)
-
     def publish(self, schedules):
         if monotonic() - self.last_publication < 5:
             return
@@ -261,36 +247,30 @@ class Worker:
                 state={key: self.state.get(key) for key in ("phase", "error", "waiting_for",
                        "calendar", "active_operation", "publisher_error")}, rule_version=VERSION,
             )
+            try:
+                payload = encoded(view)
+            except ValueError:
+                self.report(publisher_error="工作台发布失败，保留上次结果")
+                return
             with self.lock:
-                self.view = view
+                self.view, self.view_json = view, payload
             self.view_input, self.view_dirty = view_input, False
-        if not self.bridge_prepared or (self.published_view and self.published_view["id"] == self.view["result_id"]):
-            return
-        try:
-            self.bridge.publish(self.view)
-        except (httpx.HTTPError, ValueError):
-            self.report(publisher_error="工作台发布失败，保留上次结果")
-        else:
             self.published_view = dict(
-                id=self.view["result_id"], published_ms=int(time() * 1000),
+                id=view["result_id"], published_ms=int(time() * 1000),
                 scope=(snapshot["revision"], self.focus.run, len(scope)), targets=self.targets,
-                coverage=self.view["summary"],
+                coverage=view["summary"],
             )
             self.report(publisher_error=None)
 
     def publish_runtime(self, *, alive=True):
         now = monotonic()
-        if not self.bridge_prepared or now < self.runtime_retry:
-            return
         status = runtime_projection(
             self.state, focus=self.focus, scope_count=len(self.active_scope()) if self.focus else None,
             targets=self.targets, market_day=self.market_day, published=self.published_view, worker_alive=alive,
         )
         host = status.get("host_job_status") or {}
         comparison = dict(status, host_job_status={k: v for k, v in host.items() if k != "checked_at"})
-        # Stage changes can alternate twice per scheduler turn. Every ingest
-        # clears host caches, so coalesce transient analysis/wait updates. Source
-        # operations, errors, new results and shutdown remain immediate.
+        # Coalesce transient analysis/wait updates between page polls.
         immediate = self.last_runtime is None or not alive or (
             comparison["result_id"] != self.last_runtime["result_id"]
         ) or (
@@ -302,13 +282,9 @@ class Worker:
         interval = 10 if comparison == self.last_runtime else 5
         if not immediate and now - self.last_heartbeat < interval:
             return
-        row = dict(scope="lan.ma55", payload_json=encoded(dict(status, status_at_ms=int(time() * 1000))))
-        try:
-            self.publisher.ingest(RUNTIME_ID, [row], timeout=2)
-        except (httpx.HTTPError, ValueError):
-            self.runtime_retry = now + 5
-        else:
-            self.last_runtime, self.last_heartbeat = comparison, now
+        with self.lock:
+            self.runtime_view = dict(status, status_at_ms=int(time() * 1000))
+        self.last_runtime, self.last_heartbeat = comparison, now
 
     def mark_task(self, phase, operation, symbols):
         self.report(phase=phase, work_stage=None if phase == "ANALYZING" else phase,
@@ -317,12 +293,12 @@ class Worker:
         self.publish_runtime()
 
     def service_commands(self, sessions, schedules, weeks):
-        if not self.bridge_prepared or monotonic() - self.last_commands < 0.8:
+        if monotonic() - self.last_commands < 0.8:
             return
         self.last_commands = monotonic()
         try:
             self.bridge.consume(self.market_day, sessions, schedules, weeks)
-        except (httpx.HTTPError, ValueError):
+        except ValueError:
             self.report(command_error="工作台请求或回执暂不可用")
         else:
             self.report(command_error=None)
@@ -411,7 +387,7 @@ class Worker:
                 self.owner, os.environ.get("TUSHARE_RELAY_TOKEN"), os.environ.get("TUSHARE_RELAY_URL"),
                 self.stop, int(self.settings.get("dc_requests_per_minute", 18)),
             )
-            self.bridge = WorkbenchBridge(self.owner, self.focus, self.observations, self.publisher)
+            self.bridge = WorkbenchBridge(self.owner, self.focus, self.observations)
             self.report(database_connected=True)
             key = self.settings.get("tickflow_api_key") or os.environ.get("TICKFLOW_API_KEY")
             if key:
@@ -429,7 +405,6 @@ class Worker:
                 work = None
                 phase, stage, waiting_stage, wait_reason = "WAITING_NEXT_15M", None, None, None
                 try:
-                    self.prepare_bridge()
                     if self.last_runtime is None:
                         self.publish_runtime()
                     self.service_commands(sessions, schedules, weeks)
@@ -557,7 +532,6 @@ class Worker:
             if self.owner:
                 self.owner.checkpoint()
                 self.owner.close()
-            self.publisher.close()
             self.http.close()
             self.lease.close()
             self.report(database_connected=False, backend_scanning=False)

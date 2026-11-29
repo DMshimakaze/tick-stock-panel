@@ -6,7 +6,6 @@ from .clock import CN, close_label, completed_through, position
 from .energy import Config, Profile, aggregate, build_profile, complete, evaluate, multiple_at, valid
 from .providers import DISPLAY, NAMES, Day, aggregate_quote
 
-VIEW_TABLE = 'market_volpulse_view_v1'
 MARKETS = ('000001.SH', '399106.SZ')
 
 
